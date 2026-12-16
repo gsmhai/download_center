@@ -1,0 +1,8 @@
+# Build & runtime data
+/download_center
+/download_center.exe
+/data/
+/files/
+*.log
+*.env
+.DS_Store

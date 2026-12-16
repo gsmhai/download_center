@@ -1,0 +1,11 @@
+{{DOMAIN}} {
+    @not_download {
+        not path /dl/*
+    }
+    encode @not_download zstd gzip
+
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+    }
+}

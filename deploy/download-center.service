@@ -1,0 +1,25 @@
+[Unit]
+Description=GSMHai Software Download Center
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=downloadcenter
+Group=downloadcenter
+WorkingDirectory=/var/lib/download_center
+EnvironmentFile=/etc/download_center.env
+ExecStart=/opt/download_center/download_center
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/download_center
+
+[Install]
+WantedBy=multi-user.target

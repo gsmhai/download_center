@@ -1,0 +1,60 @@
+# 复制到您的 sap-tool 仓库中的 .github/workflows/publish-sap-tool.yml
+# 并在仓库 Settings -> Secrets and variables -> Actions 中新增 Secret:
+#   GSMHAI_DEPLOY_TOKEN = (从 https://gsmhai.bbroot.com 后台「GitHub 联动」复制)
+
+name: Build & Push sap-tool to gsmhai.bbroot.com
+
+on:
+  # 方式 1：在 GitHub 创建并发布 Release（会自动同步多行 Release 说明）
+  release:
+    types: [published]
+  # 方式 2：推送 v 开头的 Tag（如 git tag v1.2.1 && git push --tags）
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 1. 替换为您的实际编译与打包命令
+      - name: Build & Package sap-tool
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          zip -r "dist/sap-tool-${VERSION}.zip" . -x ".git/*" ".github/*" "dist/*"
+
+      # 2. 自动推送到 gsmhai.bbroot.com（完整保留多行 notes 换行）
+      - name: Upload to download_center
+        env:
+          DEPLOY_TOKEN: ${{ secrets.GSMHAI_DEPLOY_TOKEN }}
+          RELEASE_NOTES: ${{ github.event.release.body }}
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          FILE="dist/sap-tool-${VERSION}.zip"
+
+          # 如果是直接 push tag 而非 GitHub Release，则自动提取最近提交作为多行更新说明
+          if [ -z "${RELEASE_NOTES}" ]; then
+            PREV_TAG=$(git describe --tags --abbrev=0 "${VERSION}^" 2>/dev/null || true)
+            if [ -n "${PREV_TAG}" ]; then
+              RELEASE_NOTES=$(git log "${PREV_TAG}..${VERSION}" --pretty=format:"- %s")
+            else
+              RELEASE_NOTES=$(git log -n 5 --pretty=format:"- %s")
+            fi
+          fi
+
+          curl -fSL -X POST "https://gsmhai.bbroot.com/api/ci/upload" \
+            -H "Authorization: Bearer ${DEPLOY_TOKEN}" \
+            -F "software_id=sap-tool" \
+            -F "software_name=sap-tool" \
+            -F "category=SAP 工具" \
+            -F "description=sap-tool 官方发布版，支持高速直链与断点续传。" \
+            -F "version=${VERSION}" \
+            -F "repo=${GITHUB_REPOSITORY}" \
+            -F "notes=${RELEASE_NOTES}" \
+            -F "file=@${FILE}"
