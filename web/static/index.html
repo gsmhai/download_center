@@ -114,9 +114,14 @@
       <!-- SUBVIEW 1: SOFTWARE MANAGE -->
       <div id="admin-sub-manage" class="admin-panel">
         <div class="card overflow-hidden">
-          <div class="card-header">
-            <span class="card-title">已发布软件与版本</span>
+          <div class="card-header wrap">
+            <div class="card-header-left">
+              <span class="card-title">已发布软件与版本</span>
+              <span id="admin-manage-summary" class="muted text-xs"></span>
+            </div>
             <div class="btn-group">
+              <input id="admin-sw-filter" type="text" class="input-sm" placeholder="筛选软件 / 版本 / 文件名..." autocomplete="off" />
+              <button id="btn-refresh-admin-sw" class="btn btn-ghost btn-sm" type="button">刷新</button>
               <button class="btn btn-ghost btn-sm" data-goto-atab="github" type="button">GitHub 自动推送</button>
               <button class="btn btn-primary btn-sm" data-goto-atab="upload" type="button">+ 手动上传</button>
             </div>
@@ -377,11 +382,6 @@
         <div id="m-notes" class="notes-box"></div>
       </div>
 
-      <div class="form-stack-sm">
-        <div class="section-label">全部版本</div>
-        <div id="m-versions" class="version-box divide-list"></div>
-      </div>
-
       <div class="modal-foot">
         <button id="btn-close-detail-2" class="btn btn-ghost" type="button">关闭</button>
         <a id="m-dl-link" href="#" class="btn btn-primary">下载最新版本</a>
@@ -415,7 +415,7 @@
   </div>
 
   <!-- ==================== EDIT SOFTWARE MODAL ==================== -->
-  <div id="edit-modal" class="modal-backdrop hidden">
+  <div id="edit-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-box modal-sm">
       <div class="modal-head">
         <h3 class="modal-title">编辑软件信息</h3>
@@ -438,6 +438,69 @@
         <div class="modal-foot">
           <button id="btn-cancel-edit" class="btn btn-ghost" type="button">取消</button>
           <button class="btn btn-primary" type="submit">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== EDIT VERSION / REPLACE FILE MODAL ==================== -->
+  <div id="edit-ver-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div class="min-w-0">
+          <h3 id="ev-title" class="modal-title">编辑版本</h3>
+          <div id="ev-current-meta" class="muted text-xs mono mt-4"></div>
+        </div>
+        <button id="btn-close-ev" class="btn btn-icon" type="button" aria-label="关闭">×</button>
+      </div>
+
+      <form id="edit-ver-form" class="form-stack">
+        <input id="ev-soft-id" type="hidden" />
+        <input id="ev-rel-id" type="hidden" />
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="ev-version">版本号 *</label>
+            <input id="ev-version" type="text" class="mono" required placeholder="例如：v1.0.1" />
+          </div>
+          <div class="field">
+            <label for="ev-filename">下载文件名 *</label>
+            <input id="ev-filename" type="text" class="mono" required placeholder="例如：sap-tool-v1.0.1.zip" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="ev-notes">更新日志（支持多行换行）</label>
+          <textarea id="ev-notes" rows="5" placeholder="每行一条更新说明"></textarea>
+        </div>
+
+        <div class="field">
+          <div class="info-label-row">
+            <label for="ev-file">替换安装包（可选）</label>
+            <button id="ev-clear-file" class="link-btn danger-link hidden" type="button">清除已选文件</button>
+          </div>
+          <label class="dropzone dropzone-compact" id="ev-dropzone">
+            <input id="ev-file" type="file" class="hidden" />
+            <div class="dropzone-title" id="ev-file-label">点击选择或拖拽新安装包到此处替换</div>
+            <div class="muted text-xs">留空则仅修改上方文字信息；替换后将自动重新计算 SHA-256 并清理旧文件</div>
+          </label>
+        </div>
+
+        <div id="ev-progress-wrap" class="progress-wrap hidden">
+          <div class="progress-meta">
+            <span id="ev-progress-text">正在上传替换文件...</span>
+            <span id="ev-progress-pct" class="mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="ev-progress-bar" class="progress-bar" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div id="ev-error" class="alert-error hidden"></div>
+
+        <div class="modal-foot">
+          <button id="btn-cancel-ev" class="btn btn-ghost" type="button">取消</button>
+          <button id="btn-ev-submit" class="btn btn-primary" type="submit">保存修改</button>
         </div>
       </form>
     </div>

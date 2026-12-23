@@ -144,13 +144,72 @@ func (s *Server) handleAdminChangePassword(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+type adminRelease struct {
+	store.Release
+	DownloadCount int64 `json:"download_count"`
+	DownloadBytes int64 `json:"download_bytes"`
+}
+
+type adminSoftware struct {
+	ID                 string         `json:"id"`
+	Name               string         `json:"name"`
+	Category           string         `json:"category"`
+	Description        string         `json:"description"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
+	DownloadCount      int64          `json:"download_count"`
+	DownloadBytes      int64          `json:"download_bytes"`
+	TotalDownloadCount int64          `json:"total_download_count"`
+	TotalDownloadBytes int64          `json:"total_download_bytes"`
+	Versions           []adminRelease `json:"versions"`
+}
+
 func (s *Server) handleAdminSoftwareList(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
+	all := s.store.ListSoftware()
+	stats := s.store.GetDownloadStats()
+	out := make([]adminSoftware, 0, len(all))
+	for _, sw := range all {
+		vers := make([]adminRelease, 0, len(sw.Versions))
+		var activeCount, activeBytes int64
+		for _, v := range sw.Versions {
+			vs := stats.Version(sw.ID, v.Version)
+			activeCount += vs.Count
+			activeBytes += vs.Bytes
+			vers = append(vers, adminRelease{
+				Release:       v,
+				DownloadCount: vs.Count,
+				DownloadBytes: vs.Bytes,
+			})
+		}
+		ss := stats.BySoftware[sw.ID]
+		totalCount := ss.Count
+		totalBytes := ss.Bytes
+		if totalCount < activeCount {
+			totalCount = activeCount
+		}
+		if totalBytes < activeBytes {
+			totalBytes = activeBytes
+		}
+		out = append(out, adminSoftware{
+			ID:                 sw.ID,
+			Name:               sw.Name,
+			Category:           sw.Category,
+			Description:        sw.Description,
+			CreatedAt:          sw.CreatedAt,
+			UpdatedAt:          sw.UpdatedAt,
+			DownloadCount:      activeCount,
+			DownloadBytes:      activeBytes,
+			TotalDownloadCount: totalCount,
+			TotalDownloadBytes: totalBytes,
+			Versions:           vers,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"software": s.store.ListSoftware(),
+		"software": out,
 	})
 }
 
@@ -182,6 +241,20 @@ func (s *Server) handleAdminSoftwareItem(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// DELETE /api/admin/software/{id}
+	if len(parts) == 1 && r.Method == http.MethodDelete {
+		storedFiles, err := s.store.DeleteSoftware(softID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该软件"})
+			return
+		}
+		for _, stored := range storedFiles {
+			_ = os.Remove(filepath.Join(s.cfg.FilesDir, filepath.Base(stored)))
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
 	// POST /api/admin/software/{id}/latest
 	if len(parts) == 2 && parts[1] == "latest" && r.Method == http.MethodPost {
 		var req struct {
@@ -196,6 +269,12 @@ func (s *Server) handleAdminSoftwareItem(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
+	// PUT /api/admin/software/{id}/versions/{releaseID} (supports multipart with optional file replacement or JSON)
+	if len(parts) == 3 && parts[1] == "versions" && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
+		s.handleAdminUpdateVersion(w, r, softID, parts[2])
 		return
 	}
 
@@ -215,6 +294,116 @@ func (s *Server) handleAdminSoftwareItem(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "不支持的操作"})
+}
+
+func (s *Server) handleAdminUpdateVersion(w http.ResponseWriter, r *http.Request, softID, releaseID string) {
+	var in store.UpdateVersionInput
+	in.SoftwareID = softID
+	in.ReleaseID = releaseID
+
+	var committedStored string
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		up, err := s.streamMultipartForm(r, false)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		cleanupTemp := true
+		defer func() {
+			if cleanupTemp && up.TempPath != "" {
+				_ = os.Remove(up.TempPath)
+			}
+		}()
+
+		in.Version = strings.TrimSpace(up.Fields["version"])
+		in.Filename = sanitizeFilename(up.Fields["filename"])
+		in.Notes = normalizeNotes(up.Fields["notes"])
+
+		if up.TempPath != "" {
+			publicName := in.Filename
+			if publicName == "" {
+				publicName = up.OrigFilename
+			}
+			if publicName == "" {
+				publicName = fmt.Sprintf("%s-%s.bin", softID, sanitizeSlug(in.Version))
+			}
+			in.Filename = publicName
+
+			storedName, err := s.commitUploadedFile(up.TempPath, publicName)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存替换文件失败: " + err.Error()})
+				return
+			}
+			cleanupTemp = false
+			committedStored = storedName
+
+			in.ReplaceFile = true
+			in.StoredName = storedName
+			in.Size = up.Size
+			in.SHA256 = up.SHA256
+		}
+	} else {
+		var req struct {
+			Version  string `json:"version"`
+			Filename string `json:"filename"`
+			Notes    string `json:"notes"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
+			return
+		}
+		in.Version = strings.TrimSpace(req.Version)
+		in.Filename = sanitizeFilename(req.Filename)
+		in.Notes = normalizeNotes(req.Notes)
+	}
+
+	if in.Version == "" {
+		if committedStored != "" {
+			_ = os.Remove(filepath.Join(s.cfg.FilesDir, committedStored))
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "版本号不能为空"})
+		return
+	}
+	if in.Filename == "" {
+		if committedStored != "" {
+			_ = os.Remove(filepath.Join(s.cfg.FilesDir, committedStored))
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "下载文件名不能为空或包含非法字符"})
+		return
+	}
+
+	updated, replacedStored, err := s.store.UpdateVersion(in)
+	if err != nil {
+		if committedStored != "" {
+			_ = os.Remove(filepath.Join(s.cfg.FilesDir, committedStored))
+		}
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到对应软件或版本"})
+		case errors.Is(err, store.ErrVersionConflict):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("版本号 %s 已存在于该软件中", in.Version)})
+		case errors.Is(err, store.ErrFilenameConflict):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("文件名 %s 已被其他版本占用", in.Filename)})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存修改失败: " + err.Error()})
+		}
+		return
+	}
+
+	if replacedStored != "" && replacedStored != committedStored {
+		_ = os.Remove(filepath.Join(s.cfg.FilesDir, filepath.Base(replacedStored)))
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"version":  updated.Version,
+		"filename": updated.Filename,
+		"size":     updated.Size,
+		"sha256":   updated.SHA256,
+		"replaced": in.ReplaceFile,
+	})
 }
 
 func (s *Server) handleAdminUpload(w http.ResponseWriter, r *http.Request) {

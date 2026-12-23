@@ -17,6 +17,7 @@ import (
 var (
 	ErrNotFound         = errors.New("not found")
 	ErrFilenameConflict = errors.New("filename already exists in another release")
+	ErrVersionConflict  = errors.New("version already exists in this software")
 )
 
 type Release struct {
@@ -90,16 +91,32 @@ type persistedData struct {
 	CIPushLogs   []CIPushLog `json:"ci_push_logs"`
 }
 
+type VersionStats struct {
+	Count int64 `json:"count"`
+	Bytes int64 `json:"bytes"`
+}
+
+type DownloadStatsSnapshot struct {
+	ByVersion  map[string]VersionStats // key: softwareID + "\x00" + version
+	BySoftware map[string]VersionStats // key: softwareID
+}
+
+func versionStatsKey(softwareID, version string) string {
+	return softwareID + "\x00" + version
+}
+
 type Store struct {
-	mu           sync.RWMutex
-	dataDir      string
-	filesDir     string
-	storePath    string
-	trafficPath  string
-	maxLogs      int
-	data         persistedData
-	trafficLogs  []TrafficLog
-	InitPassword string // non-empty only on first bootstrap when generated automatically
+	mu            sync.RWMutex
+	dataDir       string
+	filesDir      string
+	storePath     string
+	trafficPath   string
+	maxLogs       int
+	data          persistedData
+	trafficLogs   []TrafficLog
+	versionStats  map[string]VersionStats
+	softwareStats map[string]VersionStats
+	InitPassword  string // non-empty only on first bootstrap when generated automatically
 }
 
 func New(dataDir, filesDir, defaultUser, defaultPass string, maxLogs int) (*Store, error) {
@@ -114,11 +131,13 @@ func New(dataDir, filesDir, defaultUser, defaultPass string, maxLogs int) (*Stor
 	}
 
 	s := &Store{
-		dataDir:     dataDir,
-		filesDir:    filesDir,
-		storePath:   filepath.Join(dataDir, "store.json"),
-		trafficPath: filepath.Join(dataDir, "traffic.jsonl"),
-		maxLogs:     maxLogs,
+		dataDir:       dataDir,
+		filesDir:      filesDir,
+		storePath:     filepath.Join(dataDir, "store.json"),
+		trafficPath:   filepath.Join(dataDir, "traffic.jsonl"),
+		maxLogs:       maxLogs,
+		versionStats:  make(map[string]VersionStats),
+		softwareStats: make(map[string]VersionStats),
 	}
 
 	if err := s.loadOrInit(defaultUser, defaultPass); err != nil {
@@ -218,6 +237,8 @@ func (s *Store) loadTrafficLogs() error {
 	defer f.Close()
 
 	var logs []TrafficLog
+	verStats := make(map[string]VersionStats)
+	swStats := make(map[string]VersionStats)
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -227,6 +248,17 @@ func (s *Store) loadTrafficLogs() error {
 		}
 		var item TrafficLog
 		if err := json.Unmarshal([]byte(line), &item); err == nil {
+			vk := versionStatsKey(item.SoftwareID, item.Version)
+			vs := verStats[vk]
+			vs.Count++
+			vs.Bytes += item.BytesSent
+			verStats[vk] = vs
+
+			ss := swStats[item.SoftwareID]
+			ss.Count++
+			ss.Bytes += item.BytesSent
+			swStats[item.SoftwareID] = ss
+
 			logs = append(logs, item)
 		}
 	}
@@ -234,6 +266,8 @@ func (s *Store) loadTrafficLogs() error {
 		logs = logs[len(logs)-s.maxLogs:]
 	}
 	s.trafficLogs = logs
+	s.versionStats = verStats
+	s.softwareStats = swStats
 	return scanner.Err()
 }
 
@@ -493,6 +527,123 @@ func (s *Store) SetLatestVersion(softwareID, releaseID string) error {
 	return ErrNotFound
 }
 
+type UpdateVersionInput struct {
+	SoftwareID  string
+	ReleaseID   string
+	Version     string
+	Filename    string
+	Notes       string
+	ReplaceFile bool
+	StoredName  string
+	Size        int64
+	SHA256      string
+}
+
+// UpdateVersion modifies a release's metadata and optionally replaces its stored file.
+// If a file was replaced, the old stored filename is returned so the caller can remove it from disk.
+func (s *Store) UpdateVersion(in UpdateVersionInput) (Release, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	swIdx := -1
+	relIdx := -1
+	for i := range s.data.Software {
+		if s.data.Software[i].ID == in.SoftwareID {
+			swIdx = i
+			for j := range s.data.Software[i].Versions {
+				if s.data.Software[i].Versions[j].ID == in.ReleaseID {
+					relIdx = j
+					break
+				}
+			}
+			break
+		}
+	}
+	if swIdx == -1 || relIdx == -1 {
+		return Release{}, "", ErrNotFound
+	}
+
+	sw := &s.data.Software[swIdx]
+	rel := &sw.Versions[relIdx]
+
+	newVersion := strings.TrimSpace(in.Version)
+	if newVersion == "" {
+		newVersion = rel.Version
+	}
+	newFilename := strings.TrimSpace(in.Filename)
+	if newFilename == "" {
+		newFilename = rel.Filename
+	}
+
+	// Ensure version uniqueness within the same software.
+	for j := range sw.Versions {
+		if j != relIdx && sw.Versions[j].Version == newVersion {
+			return Release{}, "", ErrVersionConflict
+		}
+	}
+
+	// Ensure public filename uniqueness across all other releases.
+	for _, otherSw := range s.data.Software {
+		for _, otherV := range otherSw.Versions {
+			if otherSw.ID == in.SoftwareID && otherV.ID == in.ReleaseID {
+				continue
+			}
+			if otherV.Filename == newFilename {
+				return Release{}, "", ErrFilenameConflict
+			}
+		}
+	}
+
+	oldRel := *rel
+	oldUpdatedAt := sw.UpdatedAt
+	var replacedStored string
+
+	rel.Version = newVersion
+	rel.Filename = newFilename
+	rel.Notes = in.Notes
+	if in.ReplaceFile {
+		replacedStored = rel.StoredName
+		rel.StoredName = in.StoredName
+		rel.Size = in.Size
+		rel.SHA256 = in.SHA256
+		rel.CreatedAt = time.Now()
+	}
+	sw.UpdatedAt = time.Now()
+
+	if err := s.saveLocked(); err != nil {
+		*rel = oldRel
+		sw.UpdatedAt = oldUpdatedAt
+		return Release{}, "", err
+	}
+	return *rel, replacedStored, nil
+}
+
+// DeleteSoftware removes an entire software entry and returns all stored filenames to delete from disk.
+func (s *Store) DeleteSoftware(softwareID string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Software {
+		if s.data.Software[i].ID != softwareID {
+			continue
+		}
+		removed := s.data.Software[i]
+		stored := make([]string, 0, len(removed.Versions))
+		for _, v := range removed.Versions {
+			if v.StoredName != "" {
+				stored = append(stored, v.StoredName)
+			}
+		}
+		s.data.Software = append(s.data.Software[:i], s.data.Software[i+1:]...)
+		if err := s.saveLocked(); err != nil {
+			// Restore on disk write failure
+			s.data.Software = append(s.data.Software[:i], append([]Software{removed}, s.data.Software[i:]...)...)
+			return nil, err
+		}
+		return stored, nil
+	}
+	return nil, ErrNotFound
+}
+
 // DeleteVersion removes a release (and the software entry if it was the last version).
 // Returns the stored filename on disk so caller can remove it.
 func (s *Store) DeleteVersion(softwareID, releaseID string) (string, error) {
@@ -541,6 +692,23 @@ func (s *Store) AppendTraffic(entry TrafficLog) {
 	if len(s.trafficLogs) > s.maxLogs {
 		s.trafficLogs = s.trafficLogs[len(s.trafficLogs)-s.maxLogs:]
 	}
+
+	if s.versionStats == nil {
+		s.versionStats = make(map[string]VersionStats)
+	}
+	if s.softwareStats == nil {
+		s.softwareStats = make(map[string]VersionStats)
+	}
+	vk := versionStatsKey(entry.SoftwareID, entry.Version)
+	vs := s.versionStats[vk]
+	vs.Count++
+	vs.Bytes += entry.BytesSent
+	s.versionStats[vk] = vs
+
+	ss := s.softwareStats[entry.SoftwareID]
+	ss.Count++
+	ss.Bytes += entry.BytesSent
+	s.softwareStats[entry.SoftwareID] = ss
 
 	f, err := os.OpenFile(s.trafficPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
@@ -622,6 +790,31 @@ func (s *Store) QueryTraffic(filter string, limit int) TrafficSummary {
 		Logs:            filtered,
 		TotalLogEntries: len(s.trafficLogs),
 	}
+}
+
+// GetDownloadStats returns a snapshot of cumulative download counts and bytes
+// aggregated across the full traffic log history (including entries older than maxLogs).
+func (s *Store) GetDownloadStats() DownloadStatsSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	verCopy := make(map[string]VersionStats, len(s.versionStats))
+	for k, v := range s.versionStats {
+		verCopy[k] = v
+	}
+	swCopy := make(map[string]VersionStats, len(s.softwareStats))
+	for k, v := range s.softwareStats {
+		swCopy[k] = v
+	}
+	return DownloadStatsSnapshot{
+		ByVersion:  verCopy,
+		BySoftware: swCopy,
+	}
+}
+
+// VersionDownloadStats looks up stats for a specific software version from a snapshot.
+func (d DownloadStatsSnapshot) Version(softwareID, version string) VersionStats {
+	return d.ByVersion[versionStatsKey(softwareID, version)]
 }
 
 // AllTrafficLogs returns a snapshot of all traffic logs (newest first) for CSV export.

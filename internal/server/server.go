@@ -199,6 +199,10 @@ type parsedUpload struct {
 // streamMultipartUpload reads a multipart/form-data request streaming the "file"
 // part directly to disk while computing SHA-256, keeping memory usage minimal even for multi-GB files.
 func (s *Server) streamMultipartUpload(r *http.Request) (*parsedUpload, error) {
+	return s.streamMultipartForm(r, true)
+}
+
+func (s *Server) streamMultipartForm(r *http.Request, requireFile bool) (*parsedUpload, error) {
 	mr, err := r.MultipartReader()
 	if err != nil {
 		return nil, fmt.Errorf("无效的表单上传格式: %w", err)
@@ -226,12 +230,19 @@ func (s *Server) streamMultipartUpload(r *http.Request) (*parsedUpload, error) {
 
 		formName := part.FormName()
 		if formName == "file" {
+			origName := sanitizeFilename(part.FileName())
+			if !requireFile && origName == "" {
+				// Empty file input submitted in an edit form — skip cleanly.
+				_, _ = io.Copy(io.Discard, io.LimitReader(part, 1024))
+				_ = part.Close()
+				continue
+			}
 			if res.TempPath != "" {
 				_ = part.Close()
 				cleanup()
 				return nil, errors.New("单次仅支持上传一个文件")
 			}
-			res.OrigFilename = sanitizeFilename(part.FileName())
+			res.OrigFilename = origName
 
 			tmpFile, err := os.CreateTemp(tmpDir, "upload-*")
 			if err != nil {
@@ -278,7 +289,7 @@ func (s *Server) streamMultipartUpload(r *http.Request) (*parsedUpload, error) {
 		}
 	}
 
-	if res.TempPath == "" {
+	if requireFile && res.TempPath == "" {
 		return nil, errors.New("缺少上传文件字段 (file)")
 	}
 	return res, nil

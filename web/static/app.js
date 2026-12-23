@@ -9,12 +9,21 @@
     uploadMode: 'update',  // 'update' | 'new'
     category: '全部',
     search: '',
+    adminSearch: '',
     publicSoftware: [],
     adminSoftware: [],
     ciInfo: null,
     tokenVisible: false,
     activeModalSoft: null,
+    expandedNotes: new Set(),
+    expandedHistory: new Set(),
+    expandedHistoryAll: new Set(),
+    expandedVerNotes: new Set(),
+    expandedVerVerify: new Set(),
   };
+
+  const HISTORY_PAGE_SIZE = 5;
+  const CHEVRON_SVG = `<svg class="chevron-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`;
 
   const $ = (id) => document.getElementById(id);
 
@@ -50,6 +59,28 @@
     if (isNaN(d.getTime())) return iso;
     const pad = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function fmtDateTimeShort(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fmtCount(n) {
+    return (Number(n) || 0).toLocaleString('zh-CN');
+  }
+
+  function buildVerifyLinuxCmd(sha, filename) {
+    const safeLine = `${sha}  ${filename}`.replace(/'/g, `'\\''`);
+    return `echo '${safeLine}' | sha256sum -c -`;
+  }
+
+  function buildVerifyPowerShellCmd(sha, filename) {
+    const safeFile = String(filename || '').replace(/[`"$]/g, '');
+    return `(Get-FileHash -LiteralPath ".\\${safeFile}" -Algorithm SHA256).Hash -eq "${String(sha || '').toUpperCase()}"`;
   }
 
   function baseOrigin() {
@@ -179,6 +210,202 @@
     }
   }
 
+  function renderHistoryPanelInner(s) {
+    const total = s.versions.length;
+    const showAll = state.expandedHistoryAll.has(s.id);
+    const visibleVersions = showAll ? s.versions : s.versions.slice(0, HISTORY_PAGE_SIZE);
+    const hiddenCount = total - visibleVersions.length;
+
+    return `
+      <div class="vh-head">
+        <div class="vh-title-row">
+          <span class="vh-title">版本历史与校验信息</span>
+          <span class="tag muted-tag mono">共 ${total} 个版本</span>
+        </div>
+        <button class="btn btn-ghost vh-btn" data-copy-sums="${esc(s.id)}" type="button">复制 SHA256SUMS</button>
+      </div>
+      <div class="vh-timeline">
+        ${visibleVersions.map((v, idx) => {
+          const isLatest = idx === 0;
+          const vKey = `${s.id}::${v.id}`;
+          const notes = (v.notes || '').trim();
+          const showVerify = state.expandedVerVerify.has(vKey);
+          const showNotes = state.expandedVerNotes.has(vKey);
+          const dlHref = `/dl/${encodeURIComponent(v.filename)}`;
+          const linuxCmd = buildVerifyLinuxCmd(v.sha256, v.filename);
+          const psCmd = buildVerifyPowerShellCmd(v.sha256, v.filename);
+          return `
+            <div class="vh-item ${isLatest ? 'is-latest' : ''}">
+              <div class="vh-rail" aria-hidden="true">
+                <span class="vh-dot"></span>
+                <span class="vh-line"></span>
+              </div>
+              <div class="vh-card">
+                <div class="vh-top">
+                  <div class="vh-info">
+                    <div class="vh-ver-line">
+                      <span class="vh-ver mono">${esc(v.version)}</span>
+                      ${isLatest ? `<span class="tag primary-tag">最新</span>` : ''}
+                      <span class="muted text-xs" title="${esc(fmtDateTime(v.created_at))}">${fmtDateTimeShort(v.created_at)}</span>
+                    </div>
+                    <div class="vh-file-meta mono">
+                      <span class="vh-filename">${esc(v.filename)}</span>
+                      <span>·</span>
+                      <span>${fmtBytes(v.size)}</span>
+                    </div>
+                  </div>
+                  <div class="vh-actions">
+                    <a class="btn vh-btn vh-btn-dl" href="${dlHref}">下载</a>
+                    <button class="btn btn-ghost vh-btn" data-copy-file="${esc(v.filename)}" type="button">直链</button>
+                    <button class="btn btn-ghost vh-btn" data-copy-curl="${esc(v.filename)}" type="button">curl</button>
+                  </div>
+                </div>
+
+                <div class="vh-sha-bar">
+                  <span class="vh-sha-label mono">SHA-256</span>
+                  <code class="vh-sha-val mono">${esc(v.sha256 || '未生成')}</code>
+                  <div class="vh-sha-actions">
+                    ${v.sha256 ? `<button class="link-btn" data-copy-sha="${esc(v.sha256)}" type="button">复制</button>` : ''}
+                    ${v.sha256 ? `<button class="vh-inline-toggle" data-toggle-verify="${esc(vKey)}" data-sw-id="${esc(s.id)}" aria-expanded="${showVerify}" type="button">校验命令${CHEVRON_SVG}</button>` : ''}
+                  </div>
+                </div>
+
+                ${v.sha256 && showVerify ? `
+                  <div class="vh-sub-box">
+                    <div class="vh-cmd-row">
+                      <div class="vh-cmd-head">
+                        <span>Linux / macOS (sha256sum)</span>
+                        <button class="link-btn" data-copy-text="${esc(linuxCmd)}" data-copy-label=" sha256sum 校验命令" type="button">复制</button>
+                      </div>
+                      <code class="vh-cmd-code mono">${esc(linuxCmd)}</code>
+                    </div>
+                    <div class="vh-cmd-row">
+                      <div class="vh-cmd-head">
+                        <span>Windows (PowerShell)</span>
+                        <button class="link-btn" data-copy-text="${esc(psCmd)}" data-copy-label=" PowerShell 校验命令" type="button">复制</button>
+                      </div>
+                      <code class="vh-cmd-code mono">${esc(psCmd)}</code>
+                    </div>
+                  </div>
+                ` : ''}
+
+                ${notes ? `
+                  <div class="vh-extras-bar">
+                    <button class="vh-inline-toggle" data-toggle-ver-notes="${esc(vKey)}" data-sw-id="${esc(s.id)}" aria-expanded="${showNotes}" type="button">${showNotes ? '收起更新说明' : '查看更新说明'}${CHEVRON_SVG}</button>
+                  </div>
+                  ${showNotes ? `<div class="vh-sub-box"><div class="vh-notes-text">${esc(notes)}</div></div>` : ''}
+                ` : ''}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+      ${total > HISTORY_PAGE_SIZE ? `
+        <div class="vh-more-wrap">
+          <button class="btn btn-ghost vh-btn" data-toggle-history-all="${esc(s.id)}" type="button">
+            ${showAll ? `收起部分版本（仅显示最近 ${HISTORY_PAGE_SIZE} 个）` : `显示其余 ${hiddenCount} 个历史版本`}
+          </button>
+        </div>
+      ` : ''}
+    `;
+  }
+
+  function bindHistoryPanelEvents(panelEl) {
+    panelEl.querySelectorAll('[data-copy-file]').forEach((btn) => {
+      btn.onclick = () => copyText(`${baseOrigin()}/dl/${encodeURIComponent(btn.dataset.copyFile)}`, '下载直链');
+    });
+    panelEl.querySelectorAll('[data-copy-curl]').forEach((btn) => {
+      btn.onclick = () => copyText(`curl -C - -fLO "${baseOrigin()}/dl/${encodeURIComponent(btn.dataset.copyCurl)}"`, ' curl 命令');
+    });
+    panelEl.querySelectorAll('[data-copy-sha]').forEach((btn) => {
+      btn.onclick = () => copyText(btn.dataset.copySha, ' SHA-256 校验值');
+    });
+    panelEl.querySelectorAll('[data-copy-text]').forEach((btn) => {
+      btn.onclick = () => copyText(btn.dataset.copyText, btn.dataset.copyLabel || '内容');
+    });
+    panelEl.querySelectorAll('[data-copy-sums]').forEach((btn) => {
+      btn.onclick = () => {
+        const s = state.publicSoftware.find((x) => x.id === btn.dataset.copySums);
+        if (!s) return;
+        const lines = s.versions
+          .filter((v) => v.sha256)
+          .map((v) => `${v.sha256}  ${v.filename}`)
+          .join('\n');
+        if (!lines) {
+          showToast('暂无可复制的校验值');
+          return;
+        }
+        copyText(lines, ' SHA256SUMS');
+      };
+    });
+    panelEl.querySelectorAll('[data-toggle-verify]').forEach((btn) => {
+      btn.onclick = () => {
+        const key = btn.dataset.toggleVerify;
+        const swId = btn.dataset.swId;
+        if (state.expandedVerVerify.has(key)) state.expandedVerVerify.delete(key);
+        else state.expandedVerVerify.add(key);
+        rerenderHistoryPanel(swId);
+      };
+    });
+    panelEl.querySelectorAll('[data-toggle-ver-notes]').forEach((btn) => {
+      btn.onclick = () => {
+        const key = btn.dataset.toggleVerNotes;
+        const swId = btn.dataset.swId;
+        if (state.expandedVerNotes.has(key)) state.expandedVerNotes.delete(key);
+        else state.expandedVerNotes.add(key);
+        rerenderHistoryPanel(swId);
+      };
+    });
+    panelEl.querySelectorAll('[data-toggle-history-all]').forEach((btn) => {
+      btn.onclick = () => {
+        const swId = btn.dataset.toggleHistoryAll;
+        if (state.expandedHistoryAll.has(swId)) state.expandedHistoryAll.delete(swId);
+        else state.expandedHistoryAll.add(swId);
+        rerenderHistoryPanel(swId);
+      };
+    });
+  }
+
+  function rerenderHistoryPanel(swId) {
+    const s = state.publicSoftware.find((x) => x.id === swId);
+    if (!s) return;
+    const card = Array.from(document.querySelectorAll('[data-sw-card]'))
+      .find((el) => el.dataset.swCard === swId);
+    if (!card) return;
+    const panel = card.querySelector('.sw-history-panel');
+    if (!panel) return;
+    panel.innerHTML = renderHistoryPanelInner(s);
+    bindHistoryPanelEvents(panel);
+  }
+
+  function updateNotesOverflow() {
+    document.querySelectorAll('.sw-notes-box').forEach((box) => {
+      const swId = box.dataset.notesBox;
+      const textEl = box.querySelector('.sw-notes-text');
+      const actionsEl = box.querySelector('.sw-notes-actions');
+      const btn = box.querySelector('.sw-notes-toggle');
+      if (!textEl || !actionsEl || !btn) return;
+
+      const isExpanded = state.expandedNotes.has(swId);
+      box.classList.toggle('is-expanded', isExpanded);
+      textEl.classList.toggle('is-clamped', !isExpanded);
+
+      if (isExpanded) {
+        box.classList.add('is-overflowing');
+        actionsEl.classList.remove('hidden');
+        btn.setAttribute('aria-expanded', 'true');
+        btn.innerHTML = `收起${CHEVRON_SVG}`;
+        return;
+      }
+
+      const overflowing = textEl.scrollHeight > textEl.clientHeight + 2;
+      box.classList.toggle('is-overflowing', overflowing);
+      actionsEl.classList.toggle('hidden', !overflowing);
+      btn.setAttribute('aria-expanded', 'false');
+      btn.innerHTML = `显示更多${CHEVRON_SVG}`;
+    });
+  }
+
   function renderPublic() {
     const cats = ['全部', ...Array.from(new Set(state.publicSoftware.map((s) => s.category)))];
     if (!cats.includes(state.category)) state.category = '全部';
@@ -228,11 +455,12 @@
     listEl.innerHTML = filtered.map((s) => {
       const latest = s.versions[0];
       const dlHref = `/dl/${encodeURIComponent(latest.filename)}`;
-      const firstLine = (latest.notes || '').split('\n').map((x) => x.trim()).find(Boolean) || '';
-      const verBadge = s.versions.length > 1 ? ` (${s.versions.length}版)` : '';
+      const notesText = (latest.notes || '').trim();
+      const notesExpanded = state.expandedNotes.has(s.id);
+      const historyExpanded = state.expandedHistory.has(s.id);
 
       return `
-        <article class="card sw-card">
+        <article class="card sw-card ${historyExpanded ? 'is-history-open' : ''}" data-sw-card="${esc(s.id)}">
           <div class="sw-main">
             <div class="sw-left">
               <div class="sw-icon" aria-hidden="true">
@@ -262,25 +490,83 @@
               <a class="btn btn-primary" href="${dlHref}">立即下载</a>
               <div class="sw-sub-actions">
                 <button class="btn btn-ghost btn-sm" data-copy-file="${esc(latest.filename)}" type="button">复制直链</button>
-                <button class="btn btn-ghost btn-sm" data-detail-id="${esc(s.id)}" type="button">详情${verBadge}</button>
+                <button class="btn btn-ghost btn-sm" data-detail-id="${esc(s.id)}" type="button">详情</button>
               </div>
             </div>
           </div>
 
           <div class="sw-foot">
-            <div class="sw-foot-note">${firstLine ? `<strong>最新更新：</strong>${esc(firstLine)}` : '支持 HTTP 断点续传与 SHA-256 完整性校验'}</div>
-            <button class="link-btn" data-detail-id="${esc(s.id)}" type="button">校验值与历史版本 →</button>
+            <div class="sw-foot-head">
+              <span class="sw-foot-label">最新更新${latest.version ? ` · <span class="mono">${esc(latest.version)}</span>` : ''}</span>
+              <button class="sw-history-toggle" data-toggle-history="${esc(s.id)}" aria-expanded="${historyExpanded}" type="button">
+                <span>校验值与历史版本 (${s.versions.length})</span>${CHEVRON_SVG}
+              </button>
+            </div>
+            ${notesText ? `
+              <div class="sw-notes-box ${notesExpanded ? 'is-expanded is-overflowing' : ''}" data-notes-box="${esc(s.id)}">
+                <div class="sw-notes-text-wrap">
+                  <div class="sw-notes-text ${notesExpanded ? '' : 'is-clamped'}">${esc(notesText)}</div>
+                </div>
+                <div class="sw-notes-actions ${notesExpanded ? '' : 'hidden'}">
+                  <button class="sw-notes-toggle" data-toggle-notes="${esc(s.id)}" aria-expanded="${notesExpanded}" type="button">${notesExpanded ? `收起${CHEVRON_SVG}` : `显示更多${CHEVRON_SVG}`}</button>
+                </div>
+              </div>
+            ` : `
+              <div class="sw-foot-empty">支持 HTTP 断点续传与 SHA-256 完整性校验 · 暂无更新说明</div>
+            `}
+          </div>
+
+          <div class="sw-history-panel ${historyExpanded ? '' : 'hidden'}">
+            ${historyExpanded ? renderHistoryPanelInner(s) : ''}
           </div>
         </article>
       `;
     }).join('');
 
-    listEl.querySelectorAll('[data-copy-file]').forEach((btn) => {
+    listEl.querySelectorAll('.sw-actions [data-copy-file]').forEach((btn) => {
       btn.onclick = () => copyText(`${baseOrigin()}/dl/${encodeURIComponent(btn.dataset.copyFile)}`, '下载直链');
     });
     listEl.querySelectorAll('[data-detail-id]').forEach((btn) => {
       btn.onclick = () => openDetailModal(btn.dataset.detailId);
     });
+    listEl.querySelectorAll('[data-toggle-notes]').forEach((btn) => {
+      btn.onclick = () => {
+        const swId = btn.dataset.toggleNotes;
+        if (state.expandedNotes.has(swId)) state.expandedNotes.delete(swId);
+        else state.expandedNotes.add(swId);
+        updateNotesOverflow();
+      };
+    });
+    listEl.querySelectorAll('[data-toggle-history]').forEach((btn) => {
+      btn.onclick = () => {
+        const swId = btn.dataset.toggleHistory;
+        const card = btn.closest('.sw-card');
+        const panel = card ? card.querySelector('.sw-history-panel') : null;
+        const s = state.publicSoftware.find((x) => x.id === swId);
+        if (!card || !panel || !s) return;
+
+        const willOpen = !state.expandedHistory.has(swId);
+        if (willOpen) {
+          state.expandedHistory.add(swId);
+          panel.innerHTML = renderHistoryPanelInner(s);
+          bindHistoryPanelEvents(panel);
+        } else {
+          state.expandedHistory.delete(swId);
+          panel.innerHTML = '';
+        }
+        panel.classList.toggle('hidden', !willOpen);
+        card.classList.toggle('is-history-open', willOpen);
+        btn.setAttribute('aria-expanded', String(willOpen));
+      };
+    });
+    listEl.querySelectorAll('.sw-history-panel').forEach((panel) => {
+      if (!panel.classList.contains('hidden')) {
+        bindHistoryPanelEvents(panel);
+      }
+    });
+
+    updateNotesOverflow();
+    requestAnimationFrame(updateNotesOverflow);
   }
 
   function openDetailModal(softId) {
@@ -301,24 +587,6 @@
     $('m-sha').textContent = latest.sha256;
     $('m-notes').textContent = latest.notes || '暂无更新说明';
     $('m-dl-link').href = `/dl/${encodeURIComponent(latest.filename)}`;
-
-    $('m-versions').innerHTML = s.versions.map((v, idx) => `
-      <div class="version-row">
-        <div class="min-w-0">
-          <span class="mono"><strong>${esc(v.version)}</strong></span>
-          ${idx === 0 ? `<span class="tag primary-tag" style="margin-left:6px">最新</span>` : ''}
-          <span class="muted" style="margin-left:8px">${fmtDate(v.created_at)} · ${fmtBytes(v.size)}</span>
-        </div>
-        <div class="btn-group">
-          <button class="link-btn muted" data-m-copy="${esc(v.filename)}" type="button">直链</button>
-          <a class="link-btn" href="/dl/${encodeURIComponent(v.filename)}">下载</a>
-        </div>
-      </div>
-    `).join('');
-
-    $('m-versions').querySelectorAll('[data-m-copy]').forEach((btn) => {
-      btn.onclick = () => copyText(`${baseOrigin()}/dl/${encodeURIComponent(btn.dataset.mCopy)}`, '下载直链');
-    });
 
     $('detail-modal').classList.remove('hidden');
   }
@@ -401,27 +669,72 @@
 
   function renderAdminSoftware() {
     const el = $('admin-software-list');
+    const summaryEl = $('admin-manage-summary');
     if (state.adminSoftware.length === 0) {
+      if (summaryEl) summaryEl.textContent = '';
       el.innerHTML = `<div class="empty-card"><div class="empty-title">还没有上传任何软件</div><div class="empty-desc">点击右上角「+ 手动上传」或配置「GitHub 自动推送」发布 sap-tool。</div></div>`;
       return;
     }
 
-    el.innerHTML = state.adminSoftware.map((s) => `
+    const totalVersions = state.adminSoftware.reduce((sum, s) => sum + (s.versions?.length || 0), 0);
+    const totalActiveDownloads = state.adminSoftware.reduce((sum, s) => sum + (Number(s.download_count) || 0), 0);
+    const totalLifetimeDownloads = state.adminSoftware.reduce((sum, s) => sum + (Number(s.total_download_count ?? s.download_count) || 0), 0);
+    if (summaryEl) {
+      summaryEl.textContent = `共 ${state.adminSoftware.length} 个软件 · ${totalVersions} 个版本 · 累计下载 ${fmtCount(totalActiveDownloads)} 次`;
+      summaryEl.title = totalLifetimeDownloads > totalActiveDownloads
+        ? `按下载请求统计（含 206 续传）；含已删除历史版本共 ${fmtCount(totalLifetimeDownloads)} 次`
+        : '按下载请求统计（含 206 续传）';
+    }
+
+    const q = state.adminSearch.trim().toLowerCase();
+    const visibleSoftware = q
+      ? state.adminSoftware.filter((s) => {
+          const swHay = `${s.name} ${s.id} ${s.category} ${s.description || ''}`.toLowerCase();
+          if (swHay.includes(q)) return true;
+          return (s.versions || []).some((v) =>
+            `${v.version} ${v.filename} ${v.source || ''}`.toLowerCase().includes(q)
+          );
+        })
+      : state.adminSoftware;
+
+    if (visibleSoftware.length === 0) {
+      el.innerHTML = `<div class="empty-card"><div class="empty-title">没有匹配的软件或版本</div><div class="empty-desc">请尝试更换筛选关键词或清空搜索框。</div></div>`;
+      return;
+    }
+
+    el.innerHTML = visibleSoftware.map((s) => {
+      const swCount = Number(s.download_count) || 0;
+      const swBytes = Number(s.download_bytes) || 0;
+      const swLifetime = Number(s.total_download_count ?? swCount) || 0;
+      const swTitleParts = [`累计流量 ${fmtBytes(swBytes)}`, '按下载请求统计（含 206 续传）'];
+      if (swLifetime > swCount) {
+        swTitleParts.push(`另有已删除版本 ${fmtCount(swLifetime - swCount)} 次，历史总计 ${fmtCount(swLifetime)} 次`);
+      }
+      const swTitle = swTitleParts.join(' · ');
+
+      return `
       <div class="admin-sw-block">
         <div class="admin-sw-head">
           <div class="title-row">
             <strong>${esc(s.name)}</strong>
             <span class="tag mono muted-tag">${esc(s.id)}</span>
             <span class="tag muted-tag">${esc(s.category)}</span>
+            <span class="tag count-tag mono ${swCount > 0 ? '' : 'is-zero'}" title="${esc(swTitle)}">总下载 ${fmtCount(swCount)} 次</span>
             <span class="muted text-xs">共 ${s.versions.length} 个版本</span>
           </div>
           <div class="btn-group">
+            <button class="btn btn-ghost btn-sm" data-copy-latest="${esc(s.id)}" type="button" title="复制固定最新版链接 /dl/latest/${esc(s.id)}">固定直链</button>
             <button class="btn btn-ghost btn-sm" data-edit-sw="${esc(s.id)}" type="button">编辑信息</button>
             <button class="btn btn-ghost btn-sm" data-quick-up="${esc(s.id)}" type="button">+ 发新版</button>
+            <button class="btn btn-ghost btn-sm btn-danger" data-del-entire-sw="${esc(s.id)}" data-sw-name="${esc(s.name)}" data-ver-count="${s.versions.length}" type="button">删除软件</button>
           </div>
         </div>
         <div class="admin-ver-list divide-list">
-          ${s.versions.map((v, idx) => `
+          ${s.versions.map((v, idx) => {
+            const verCount = Number(v.download_count) || 0;
+            const verBytes = Number(v.download_bytes) || 0;
+            const verTitle = `累计流量 ${fmtBytes(verBytes)} · 按下载请求统计（含 206 续传）`;
+            return `
             <div class="admin-ver-row">
               <div class="title-row min-w-0">
                 <span class="mono"><strong>${esc(v.version)}</strong></span>
@@ -429,20 +742,43 @@
                 <span class="tag muted-tag">${esc(v.source || '手动上传')}</span>
                 <span class="mono muted">${esc(v.filename)}</span>
                 <span class="muted">· ${fmtBytes(v.size)} · ${fmtDateTime(v.created_at)}</span>
+                <span class="tag count-tag mono ${verCount > 0 ? '' : 'is-zero'}" title="${esc(verTitle)}">下载 ${fmtCount(verCount)} 次</span>
               </div>
               <div class="btn-group">
                 ${idx !== 0 ? `<button class="btn btn-sm" data-set-latest="${esc(s.id)}" data-rel="${esc(v.id)}" type="button">设为最新</button>` : ''}
+                <button class="btn btn-sm" data-edit-ver="${esc(s.id)}" data-rel="${esc(v.id)}" type="button">编辑</button>
                 <button class="btn btn-sm" data-copy-ver="${esc(v.filename)}" type="button">直链</button>
                 <button class="btn btn-sm btn-danger" data-del-sw="${esc(s.id)}" data-rel="${esc(v.id)}" data-ver="${esc(v.version)}" type="button">删除</button>
               </div>
             </div>
-          `).join('')}
+          `;
+          }).join('')}
         </div>
       </div>
-    `).join('');
+    `;
+    }).join('');
 
+    el.querySelectorAll('[data-copy-latest]').forEach((b) => {
+      b.onclick = () => copyText(`${baseOrigin()}/dl/latest/${encodeURIComponent(b.dataset.copyLatest)}`, '固定最新版链接');
+    });
     el.querySelectorAll('[data-edit-sw]').forEach((b) => {
       b.onclick = () => openEditModal(b.dataset.editSw);
+    });
+    el.querySelectorAll('[data-edit-ver]').forEach((b) => {
+      b.onclick = () => openEditVersionModal(b.dataset.editVer, b.dataset.rel);
+    });
+    el.querySelectorAll('[data-del-entire-sw]').forEach((b) => {
+      b.onclick = async () => {
+        const msg = `确定删除整个软件「${b.dataset.swName}」及其全部 ${b.dataset.verCount} 个版本吗？所有磁盘文件将被永久删除。`;
+        if (!confirm(msg)) return;
+        try {
+          await apiJSON(`/api/admin/software/${encodeURIComponent(b.dataset.delEntireSw)}`, {
+            method: 'DELETE',
+          });
+          showToast(`已删除软件 ${b.dataset.swName}`);
+          await loadAdminSoftware();
+        } catch (err) { showToast(err.message); }
+      };
     });
     el.querySelectorAll('[data-quick-up]').forEach((b) => {
       b.onclick = () => {
@@ -748,7 +1084,7 @@ jobs:
     `).join('');
   }
 
-  // ===== Edit Software & Password Modals =====
+  // ===== Edit Software, Version & Password Modals =====
   function openEditModal(softId) {
     const sw = state.adminSoftware.find((x) => x.id === softId);
     if (!sw) return;
@@ -757,6 +1093,141 @@ jobs:
     $('edit-cat').value = sw.category;
     $('edit-desc').value = sw.description;
     $('edit-modal').classList.remove('hidden');
+  }
+
+  let evOriginalFilename = '';
+  function clearEditVerFile() {
+    $('ev-file').value = '';
+    $('ev-file-label').textContent = '点击选择或拖拽新安装包到此处替换';
+    $('ev-clear-file').classList.add('hidden');
+  }
+
+  function handleEditVerFileSelected(file) {
+    if (!file) {
+      clearEditVerFile();
+      return;
+    }
+    $('ev-file-label').textContent = `待替换：${file.name} (${fmtBytes(file.size)})`;
+    $('ev-clear-file').classList.remove('hidden');
+    if ($('ev-filename').value.trim() === evOriginalFilename || !$('ev-filename').value.trim()) {
+      $('ev-filename').value = file.name;
+    }
+  }
+
+  function openEditVersionModal(softId, relId) {
+    const sw = state.adminSoftware.find((x) => x.id === softId);
+    if (!sw) return;
+    const rel = (sw.versions || []).find((v) => v.id === relId);
+    if (!rel) return;
+
+    $('ev-soft-id').value = sw.id;
+    $('ev-rel-id').value = rel.id;
+    $('ev-title').textContent = `编辑版本 · ${sw.name}`;
+    const shortSha = rel.sha256 ? `${rel.sha256.slice(0, 12)}…` : '-';
+    $('ev-current-meta').textContent = `当前文件：${rel.filename} · ${fmtBytes(rel.size)} · SHA-256 ${shortSha}`;
+    $('ev-version').value = rel.version || '';
+    $('ev-filename').value = rel.filename || '';
+    evOriginalFilename = rel.filename || '';
+    $('ev-notes').value = rel.notes || '';
+    clearEditVerFile();
+    $('ev-error').classList.add('hidden');
+    $('ev-progress-wrap').classList.add('hidden');
+    $('btn-ev-submit').disabled = false;
+    $('btn-ev-submit').textContent = '保存修改';
+    $('edit-ver-modal').classList.remove('hidden');
+  }
+
+  function handleEditVersionSubmit(e) {
+    e.preventDefault();
+    const errEl = $('ev-error');
+    errEl.classList.add('hidden');
+
+    const softId = $('ev-soft-id').value;
+    const relId = $('ev-rel-id').value;
+    const version = $('ev-version').value.trim();
+    const filename = $('ev-filename').value.trim();
+    const notes = $('ev-notes').value;
+    const fileInput = $('ev-file');
+    const file = fileInput.files && fileInput.files[0];
+
+    if (!version) {
+      errEl.textContent = '版本号不能为空';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    if (!filename) {
+      errEl.textContent = '下载文件名不能为空';
+      errEl.classList.remove('hidden');
+      return;
+    }
+
+    const fd = new FormData();
+    fd.append('version', version);
+    fd.append('filename', filename);
+    fd.append('notes', notes);
+    if (file) {
+      fd.append('file', file);
+    }
+
+    const btn = $('btn-ev-submit');
+    const wrap = $('ev-progress-wrap');
+    const bar = $('ev-progress-bar');
+    const pct = $('ev-progress-pct');
+    const txt = $('ev-progress-text');
+
+    btn.disabled = true;
+    btn.textContent = file ? '正在上传替换...' : '保存中...';
+    if (file) {
+      wrap.classList.remove('hidden');
+      bar.style.width = '0%';
+      pct.textContent = '0%';
+      txt.textContent = '正在上传替换文件...';
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', `/api/admin/software/${encodeURIComponent(softId)}/versions/${encodeURIComponent(relId)}`, true);
+    xhr.withCredentials = true;
+
+    xhr.upload.onprogress = (ev) => {
+      if (file && ev.lengthComputable) {
+        const p = Math.round((ev.loaded / ev.total) * 100);
+        bar.style.width = `${p}%`;
+        pct.textContent = `${p}%`;
+        txt.textContent = p >= 100 ? '文件传输完成，服务端正在计算 SHA-256...' : `已上传 ${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}`;
+      }
+    };
+
+    xhr.onload = async () => {
+      btn.disabled = false;
+      btn.textContent = '保存修改';
+      wrap.classList.add('hidden');
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* ignore */ }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        $('edit-ver-modal').classList.add('hidden');
+        clearEditVerFile();
+        showToast(data.replaced ? `已更新版本 ${data.version} 并替换安装包` : `已保存版本 ${data.version} 的修改`);
+        await loadAdminSoftware();
+      } else {
+        if (xhr.status === 401) {
+          $('edit-ver-modal').classList.add('hidden');
+          state.authenticated = false;
+          setView('login');
+        }
+        errEl.textContent = data.error || `保存失败 (${xhr.status})`;
+        errEl.classList.remove('hidden');
+      }
+    };
+
+    xhr.onerror = () => {
+      btn.disabled = false;
+      btn.textContent = '保存修改';
+      wrap.classList.add('hidden');
+      errEl.textContent = '网络错误，保存中断';
+      errEl.classList.remove('hidden');
+    };
+
+    xhr.send(fd);
   }
 
   async function handleEditSubmit(e) {
@@ -898,6 +1369,54 @@ jobs:
     $('btn-cancel-edit').onclick = closeEdit;
     $('edit-modal').onclick = (e) => { if (e.target.id === 'edit-modal') closeEdit(); };
     $('edit-form').onsubmit = handleEditSubmit;
+
+    // Admin software filter & refresh
+    $('admin-sw-filter').oninput = (e) => {
+      state.adminSearch = e.target.value;
+      renderAdminSoftware();
+    };
+    $('btn-refresh-admin-sw').onclick = async () => {
+      await loadAdminSoftware();
+      showToast('已刷新软件列表');
+    };
+
+    // Edit version / replace file modal
+    const closeEditVer = () => $('edit-ver-modal').classList.add('hidden');
+    $('btn-close-ev').onclick = closeEditVer;
+    $('btn-cancel-ev').onclick = closeEditVer;
+    $('edit-ver-modal').onclick = (e) => { if (e.target.id === 'edit-ver-modal') closeEditVer(); };
+    $('ev-file').onchange = (e) => handleEditVerFileSelected(e.target.files[0]);
+    $('ev-clear-file').onclick = clearEditVerFile;
+    $('edit-ver-form').onsubmit = handleEditVersionSubmit;
+
+    const evDz = $('ev-dropzone');
+    evDz.ondragover = (e) => { e.preventDefault(); evDz.classList.add('dragover'); };
+    evDz.ondragleave = () => evDz.classList.remove('dragover');
+    evDz.ondrop = (e) => {
+      e.preventDefault();
+      evDz.classList.remove('dragover');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+        $('ev-file').files = e.dataTransfer.files;
+        handleEditVerFileSelected(e.dataTransfer.files[0]);
+      }
+    };
+
+    // Close open modals with Escape key
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      ['edit-ver-modal', 'edit-modal', 'pwd-modal', 'detail-modal'].forEach((id) => {
+        const m = $(id);
+        if (m && !m.classList.contains('hidden')) m.classList.add('hidden');
+      });
+    });
+
+    // Re-check release notes overflow on viewport resize
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      if (state.view !== 'public') return;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(updateNotesOverflow, 120);
+    });
   }
 
   // ===== Bootstrap =====
